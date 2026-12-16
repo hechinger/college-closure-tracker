@@ -47,6 +47,7 @@ import gspread
 from google.auth.transport.requests import Request as _AuthRequest
 
 from classify_closure_events import normalize_closure_type
+from chain_closures import CHAIN_CONTEXT, CHAIN_REVIEW_FIELDS, MULTISTATE, PUBLIC_CHAIN_FIELDS, enrollment_bucket
 from pull_gsheet_overrides import OVERRIDES_FIELDS
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -76,10 +77,12 @@ _EDITORIAL_COLS = [
     "record_holder_desc", "review_required", "review_reason",
     "review_status", "publication_decision", "evidence_fingerprint",
     "match_method", "unitid", "opeid6",
+    "ipeds_parent_id", "ipeds_parent_name", "chain_candidate_id", "chain_outcome",
+    "chain_closure_id", "chain_counted_event_id",
 ]
 
 # Public published tab: Datawrapper and consumers read this.
-# 12 original columns + 5 publication-metadata columns.
+# Preserve existing public columns in order. Append chain and enrollment provenance.
 # closure_scope (institution | campus) is the only scope signal needed;
 # parent_institution_continued and the include_*/sheeo_approach_* flags
 # are all derivable from closure_scope and are omitted.
@@ -93,7 +96,7 @@ _PUBLIC_COLS = [
     "classification_basis", "closure_event_id",
     "fsa_closed_date_iso", "verified_closed_date_iso",
     "date_basis", "date_evidence_url", "enrollment_ipeds_year",
-]
+] + list(PUBLIC_CHAIN_FIELDS)
 
 TAB_COLUMNS: dict[str, list[str]] = {
     "closure_list": _EDITORIAL_COLS,
@@ -120,7 +123,7 @@ _OVERRIDE_PIPELINE_FIELDS = frozenset({
     "control", "program_level", "highest_degree", "enrollment", "ipeds_name",
     "college_navigator_url", "ipeds_last_active_year", "other_locations_evidence",
     "main_campus_closed_date", "records_held_by", "news_search_url",
-})
+}) | frozenset(CHAIN_CONTEXT + CHAIN_REVIEW_FIELDS)
 
 # Plain-English versions of review_reason codes, most decisive first.
 _REASON_TEXT = {
@@ -341,7 +344,8 @@ def _load_rows(
 def _has_editorial_decision(row: dict | None) -> bool:
     """True when an overrides row carries an editor's decision or note."""
     return bool(row) and any(
-        str(row.get(f, "")).strip() for f in ("closure_type", "publication_decision", "editor_note", "reviewed_by")
+        str(row.get(f, "")).strip()
+        for f in ("closure_type", "publication_decision", "editor_note", "reviewed_by", "chain_action")
     )
 
 
@@ -378,7 +382,8 @@ def _build_overrides_queue(
             # keep any decision an editor already made (historical tab).
             if not _has_editorial_decision(existing_by_event.get(event_id)):
                 continue
-        if event.get("review_required") != "true" and not _has_editorial_decision(existing_by_event.get(event_id)):
+        if (event.get("review_required") != "true" and not event.get("chain_candidate_id")
+                and not _has_editorial_decision(existing_by_event.get(event_id))):
             # Resolved by the pipeline itself (reinstatement, automatic tier or
             # exclusion): no editorial decision to show. Rows an earlier push
             # wrote without a decision are dropped too.
@@ -397,6 +402,7 @@ def _build_overrides_queue(
             "replacement_opeid8": event.get("replacement_opeid8", ""),
             "replacement_effective_date_iso": event.get("replacement_effective_date_iso", ""),
             "evidence_fingerprint": event.get("evidence_fingerprint", ""),
+            **{field: event.get(field, "") for field in CHAIN_CONTEXT + CHAIN_REVIEW_FIELDS},
             **_review_context(event, main_close_dates),
         }
         for field in _OVERRIDE_PIPELINE_FIELDS:
@@ -411,6 +417,23 @@ def _build_overrides_queue(
         ):
             row["review_status"] = "needs_re_review"
         elif event.get("review_status") == "needs_re_review":
+            row["review_status"] = "needs_re_review"
+
+        if event.get("chain_candidate_id"):
+            row["why_flagged"] = (
+                f"Potential shared shutdown. IPEDS parent: {event.get('ipeds_parent_name') or event.get('ipeds_parent_id')}."
+            )
+            row["what_to_check"] = (
+                "Compare the linked event IDs. If one source confirms a shared shutdown, "
+                "put chain_action=group and the selected member IDs on the row to publish. "
+                "Complete the chain evidence fields, then set review_status=resolved."
+            )
+            row["suggested_decision"] = "check: linked shutdown"
+            if not old and event.get("chain_outcome") == "pending":
+                row["review_status"] = "pending"
+        if old.get("chain_action") and old.get("chain_candidate_id") != event.get("chain_candidate_id"):
+            row["review_status"] = "needs_re_review"
+        if event.get("chain_outcome") == "needs_re_review":
             row["review_status"] = "needs_re_review"
 
         merged.append(row)
@@ -463,6 +486,8 @@ def _filter_published_rows(raw: list[dict], min_year: int = PUBLISHED_MIN_YEAR) 
     """
     pub: list[dict] = []
     for r in raw:
+        if r.get("chain_outcome") == "included_in_chain":
+            continue
         if r.get("review_status") not in _PUBLISHABLE_STATUSES or r.get("review_required") != "false":
             continue
 
@@ -527,7 +552,28 @@ def _filter_published_rows(raw: list[dict], min_year: int = PUBLISHED_MIN_YEAR) 
             "verified_closed_date_iso":    r.get("verified_closed_date_iso", ""),
             "date_basis":                 r.get("date_basis", ""),
             "date_evidence_url":          r.get("date_evidence_url", ""),
+            "chain_closure_id":            r.get("chain_closure_id", ""),
+            "chain_evidence_url":          r.get("chain_evidence_url", ""),
+            "enrollment_measure":          "unduplicated_12_month" if r.get("enrollment_headcount_total") else "",
+            "enrollment_source_year":      r.get("enrollment_ipeds_year", ""),
+            "enrollment_source_url":       "",
         })
+        if r.get("chain_outcome") == "counted":
+            value = r.get("chain_enrollment", "")
+            geography = r["chain_geography"]
+            measure = r.get("chain_enrollment_measure", "")
+            source_year = r.get("chain_enrollment_year", "")
+            pub[-1].update(
+                school_name=r["chain_name"],
+                city="",
+                state=geography,
+                enrollment_headcount_total=value,
+                enrollment_band=enrollment_bucket(value),
+                enrollment_ipeds_year=source_year if measure == "sum_of_ipeds_headcounts" else "",
+                enrollment_measure=measure,
+                enrollment_source_year=source_year,
+                enrollment_source_url=r.get("chain_enrollment_source", ""),
+            )
 
     event_ids = [r["closure_event_id"] for r in pub]
     if len(event_ids) != len(set(event_ids)):
@@ -570,7 +616,7 @@ def _pub_dicts_to_rows(pub: list[dict]) -> list[list]:
     rows = [_PUBLIC_COLS]
     for row in pub:
         sheet_row = {**row, "control_label": _sheet_control_label(row["control_label"])}
-        rows.append([sheet_row[c] for c in _PUBLIC_COLS])
+        rows.append([sheet_row.get(c, "") for c in _PUBLIC_COLS])
     return rows
 
 
@@ -681,7 +727,7 @@ def _build_by_state_data(pub: list[dict]) -> list[list]:
     by_state: dict = defaultdict(_empty_grain)
     for r in pub:
         state = r.get("state", "").strip()
-        if not state or len(state) != 2:
+        if len(state) != 2 and state != MULTISTATE:
             continue
         _bump_grain(by_state[state], r)
 
@@ -717,6 +763,11 @@ def _validate_publish_bundle(
         expected_parent = "false" if scope == "institution" else "true"
         if row.get("parent_continued") != expected_parent:
             raise ValueError(f"Invalid parent_continued for {row.get('closure_event_id', '')}")
+        if row.get("state") == MULTISTATE and (scope != "institution" or not row.get("chain_closure_id")):
+            raise ValueError("Multistate totals require a documented chain closure")
+    groups = [row["chain_closure_id"] for row in pub if row.get("chain_closure_id")]
+    if len(groups) != len(set(groups)):
+        raise ValueError("A chain shutdown appears more than once in the published data")
 
     if not by_year or by_year[0] != _BY_YEAR_HEADER:
         raise ValueError("by_year schema mismatch")
@@ -731,13 +782,17 @@ def _validate_publish_bundle(
     if (annual_inst, annual_campus) != (expected_inst, expected_campus):
         raise ValueError("by_year totals do not reconcile to published rows")
 
-    state_rows = [r for r in pub if len(r.get("state", "").strip()) == 2]
+    state_rows = [r for r in pub if len(r.get("state", "").strip()) == 2 or r.get("state") == MULTISTATE]
     state_inst = sum(r[5] for r in by_state[1:])
     state_campus = sum(r[6] for r in by_state[1:])
     expected_state_inst = sum(1 for r in state_rows if r["closure_scope"] == "institution")
     expected_state_campus = sum(1 for r in state_rows if r["closure_scope"] == "campus")
     if (state_inst, state_campus) != (expected_state_inst, expected_state_campus):
         raise ValueError("by_state totals do not reconcile to published rows")
+    mapped = sum(r[5] for r in by_state[1:] if r[0] != MULTISTATE)
+    multistate = sum(r[5] for r in by_state[1:] if r[0] == MULTISTATE)
+    if multistate and mapped + multistate != annual_inst:
+        raise ValueError("National totals must reconcile to state and multistate closures")
 
 
 # ---------------------------------------------------------------------------
@@ -866,7 +921,9 @@ def _build_readme_data(generated_at: str = "") -> list[list]:
         ["  institution stopped (federal records show no other location still open, or it stopped reporting"],
         ["  to IPEDS as active)."],
         ["  Mergers are not closures (see the mergers tab). Every new closure is reviewed by an editor."],
-        ["  Chains that held separate federal approvals for several schools count once per school."],
+        ["  Shared IPEDS ownership and close dates create a candidate. Counts stay separate until editorial approval."],
+        ["  For a verified shutdown, use group on one overrides row and list all reviewed event IDs on that row."],
+        ["  Approved multistate shutdowns count once nationally and are excluded from individual map rates."],
         ["vs SHEEO (2008-2023: 848 vs our 1,048; associate-or-higher 287 vs our 415): the rules are strict in"],
         ["  different places. SHEEO counts a college"],
         ["  only when EVERY federal location record is closed. FSA often leaves one marked open after a school"],

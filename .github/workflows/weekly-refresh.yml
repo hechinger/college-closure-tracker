@@ -76,7 +76,7 @@ jobs:
         run: |
           python scripts/parse_federal_sources.py
           python scripts/build_ipeds_crosswalk.py --year-cache-dir /tmp/ipeds-cache
-          python scripts/classify_closure_events.py
+          python scripts/classify_closure_events.py --queue-chain-review
 
       # Informational: SHEEO-method replication and reconciliation (log only).
       - name: Benchmark against SHEEO method

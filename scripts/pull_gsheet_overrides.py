@@ -52,6 +52,8 @@ DEFAULT_OUTPUT = PROJECT / "data" / "manual" / "closure_type_overrides.csv"
 # push; only the decision columns are editorial. The suggestion columns are
 # never applied: a row changes classification only when an editor sets
 # review_status=resolved and fills the decision columns.
+from chain_closures import CHAIN_CONTEXT, CHAIN_FIELDS, CHAIN_REVIEW_FIELDS, chain_decision_error
+
 OVERRIDES_FIELDS = [
     # --- who / where / when (pipeline) ---
     "closure_event_id",
@@ -98,7 +100,7 @@ OVERRIDES_FIELDS = [
     "replacement_opeid8",
     "replacement_effective_date_iso",
     "evidence_fingerprint",
-]
+] + list(CHAIN_CONTEXT + CHAIN_FIELDS + CHAIN_REVIEW_FIELDS)
 
 _SCOPES = [
     "https://spreadsheets.google.com/feeds",
@@ -170,7 +172,11 @@ def _validate_rows(rows: list[dict[str, str]]) -> tuple[list[dict[str, str]], in
             errors += 1
             continue
 
-        if status == "resolved":
+        if status == "resolved" and row.get("chain_action") and (error := chain_decision_error(row)):
+            print(f"  WARNING: row {i} ({event_id}) skipped — {error}", file=sys.stderr)
+            errors += 1
+            continue
+        if status == "resolved" and (not row.get("chain_action") or ctype or decision):
             if not ctype or ctype not in VALID_EVENT_TYPES:
                 print(f"  WARNING: row {i} ({event_id or opeid8}) skipped — invalid resolved closure_type {ctype!r}",
                       file=sys.stderr)

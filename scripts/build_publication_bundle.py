@@ -70,8 +70,8 @@ def _build_change_report(current: list[dict], previous: list[dict]) -> list[dict
             status = "added"
         elif new is None:
             status = "removed"
-        elif (old.get("closure_scope"), old.get("closure_type")) != (
-            new.get("closure_scope"), new.get("closure_type")
+        elif (old.get("closure_scope"), old.get("closure_type"), old.get("chain_closure_id", "")) != (
+            new.get("closure_scope"), new.get("closure_type"), new.get("chain_closure_id", "")
         ):
             status = "reclassified"
         elif old.get("closed_date_iso") != new.get("closed_date_iso"):
