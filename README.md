@@ -36,10 +36,9 @@ Unreviewed cases from before 2007 are no longer in the editors' queue.*
   closes **and** federal data point to the institution itself having stopped:
   federal records don't show any other location still open, or the school
   stopped reporting to IPEDS as an active institution.
-- **We count schools the way the federal government does.** Chains that held
-  separate federal approvals for several schools count once per school. Triangle
-  Tech's Pittsburgh, Greensburg and DuBois schools are three closures, for
-  example. Branches under one approval count once, through their main campus.
+- **We start with federal school records.** Schools with separate federal
+  approvals count separately until an editor documents a shared shutdown.
+  Branches under one approval count once, through their main campus.
 - **Mergers and affiliations are not closures.** When a school's operations
   continued under another institution, an editor confirms it and it is listed
   on the `mergers` tab instead.
