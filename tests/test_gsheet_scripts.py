@@ -613,6 +613,20 @@ class TestByYearReconciliation:
         assert year_row[13] == 1  # 1 campus
         assert year_row[14] == 2  # all_published_events
 
+    def test_masters_or_doctorate_only_counts_confirmed_graduate_institutions(self):
+        rows = [
+            {"closed_year": "2024", "closed_date_iso": "2024-05-01",
+             "closure_scope": scope, "credential_level": degree}
+            for scope, degree in (
+                ("institution", "Master's"), ("institution", "Doctoral"),
+                ("institution", "Bachelor's or above"), ("campus", "Master's"),
+            )
+        ]
+        header, annual, monthly = pgs._build_by_year_data(rows)
+        for row in (annual, monthly):
+            assert row[header.index("Master’s or doctorate")] == 2
+            assert row[header.index("unknown_credential")] == 1
+
     def test_monthly_rows_present_for_months_with_data(self):
         pub = pgs._filter_published_rows(self._two_inst_rows())
         data = pgs._build_by_year_data(pub)

@@ -581,11 +581,14 @@ def _pub_dicts_to_rows(pub: list[dict]) -> list[list]:
 _MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
+GRADUATE_SERIES_LABEL = "Master’s or doctorate"
+GRADUATE_CREDENTIAL_LEVELS = ("Master's", "Doctoral")
+
 _BY_YEAR_HEADER = [
     "year", "month_num", "month",
     # Backward-compatible institution-only breakdowns:
     "total", "for_profit", "nonprofit", "public",
-    "non_degree", "certificate", "associate", "bachelor", "graduate",
+    "non_degree", "certificate", "associate", "bachelor", GRADUATE_SERIES_LABEL,
     # New scope/reconciliation columns:
     "institution_closures", "campus_closures", "all_published_events",
     "unknown_control", "unknown_credential",
@@ -623,7 +626,7 @@ def _bump_grain(d: dict, row: dict) -> None:
         elif cred == "Certificate":   d["cert"] += 1
         elif cred == "Associate's":   d["assoc"] += 1
         elif cred == "Bachelor's":    d["bach"] += 1
-        elif cred in ("Master's", "Doctoral", "Bachelor's or above"):
+        elif cred in GRADUATE_CREDENTIAL_LEVELS:
             d["grad"] += 1
         else:
             d["unk_cred"] += 1
@@ -831,6 +834,7 @@ def _build_readme_data(generated_at: str = "") -> list[list]:
         ["  A MINIMUM, not a headline: ~11,600 locations closed since 2007 while their college continued,"],
         ["  most reporting under the parent (incl. extension and high-school sites). Also in by_year/by_state."],
         [f"by_year — institution and campus counts, {PUBLISHED_MIN_YEAR}–{PUBLISHED_MAX_YEAR}."],
+        ["  Master’s or doctorate counts institutions whose highest degree offered is a master’s or doctorate."],
         [f"by_state — institution and campus counts, {PUBLISHED_MIN_YEAR}–{PUBLISHED_MAX_YEAR}."],
         ["mergers — editor-confirmed mergers and affiliations (excluded from closure counts), with basis and source."],
         [""],
