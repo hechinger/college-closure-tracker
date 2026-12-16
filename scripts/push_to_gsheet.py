@@ -100,6 +100,15 @@ TAB_COLUMNS: dict[str, list[str]] = {
     "published":    _PUBLIC_COLS,
 }
 
+CONTROL_SHEET_LABELS = {
+    "for-profit": "Private for-profit",
+    "nonprofit": "Private nonprofit",
+}
+
+
+def _sheet_control_label(value: str) -> str:
+    return CONTROL_SHEET_LABELS.get(value, value)
+
 _OVERRIDE_PIPELINE_FIELDS = frozenset({
     "closure_event_id", "opeid8", "school_name", "state",
     "fsa_closed_date_iso", "review_reason", "candidate_closure_scope",
@@ -324,6 +333,7 @@ def _load_rows(
     raw.sort(key=lambda r: r.get("closed_date_iso", ""), reverse=True)
     result: list[list[str]] = [columns]
     for row in raw:
+        row["control_label"] = _sheet_control_label(row.get("control_label", ""))
         result.append([row.get(c, "") for c in columns])
     return result
 
@@ -434,6 +444,7 @@ def _build_overrides_queue(
         row["suggested_closure_type"] = normalize_closure_type(row.get("suggested_closure_type"))
         row["closure_type"] = normalize_closure_type(row.get("closure_type"))
 
+        row["control"] = _sheet_control_label(row["control"])
     # Within each status, newest closures first: those are the time-sensitive ones.
     status_order = {"needs_re_review": 0, "pending": 1, "needs_more_evidence": 2, "resolved": 3}
     merged.sort(key=lambda r: (r.get("fsa_closed_date_iso", ""), r.get("opeid8", "")), reverse=True)
@@ -555,7 +566,11 @@ def _split_by_scope(pub: list[dict]) -> tuple[list[dict], list[dict]]:
 
 def _pub_dicts_to_rows(pub: list[dict]) -> list[list]:
     """Convert published dicts to list-of-lists for gspread (header first)."""
-    return [_PUBLIC_COLS] + [[d[c] for c in _PUBLIC_COLS] for d in pub]
+    rows = [_PUBLIC_COLS]
+    for row in pub:
+        sheet_row = {**row, "control_label": _sheet_control_label(row["control_label"])}
+        rows.append([sheet_row[c] for c in _PUBLIC_COLS])
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -768,7 +783,7 @@ def _build_mergers_data(path: Path) -> list[list]:
         fsa_date = r.get("fsa_closed_date_iso", "") or r.get("closed_date_iso", "")
         out.append([
             r.get("school_name", ""), r.get("city", ""), r.get("state", ""), r.get("opeid8", ""),
-            r.get("control_label", ""), r.get("program_level", ""), fsa_date, fsa_date[:4],
+            _sheet_control_label(r.get("control_label", "")), r.get("program_level", ""), fsa_date, fsa_date[:4],
             MERGER_TYPES[r["closure_type"]], r.get("closure_type_basis", ""),
             r.get("date_evidence_url", ""), r.get("replacement_opeid8", ""), r.get("closure_event_id", ""),
         ])
