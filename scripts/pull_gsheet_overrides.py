@@ -172,7 +172,11 @@ def _validate_rows(rows: list[dict[str, str]]) -> tuple[list[dict[str, str]], in
             errors += 1
             continue
 
-        if status == "resolved" and row.get("chain_action") and (error := chain_decision_error(row)):
+        chain_input = {
+            field: str(row.get(field, "")).strip()
+            for field in (*CHAIN_FIELDS, "chain_candidate_id", "closure_event_id")
+        }
+        if status == "resolved" and chain_input["chain_action"] and (error := chain_decision_error(chain_input)):
             print(f"  WARNING: row {i} ({event_id}) skipped — {error}", file=sys.stderr)
             errors += 1
             continue
