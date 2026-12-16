@@ -9,6 +9,18 @@ on:
         description: "Optional staging Sheet ID. When set, writes there instead of the live Sheet and opens no issues."
         required: false
         default: ""
+      validate_only:
+        description: "Download and build a staging bundle without writing to Google Sheets or the release."
+        type: boolean
+        default: false
+      wsf_release_date:
+        description: "Optional fallback Access edition from wsf-current (YYYY-MM-DD)."
+        type: string
+        default: ""
+
+concurrency:
+  group: closure-tracker-publication
+  cancel-in-progress: false
 
 jobs:
   refresh:
@@ -28,6 +40,7 @@ jobs:
       - run: pip install -r requirements.txt
 
       - id: auth
+        if: ${{ !inputs.validate_only }}
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
@@ -36,20 +49,17 @@ jobs:
       - name: Download FSA weekly closed-school search file
         run: python scripts/download_weekly_closed_school_search_file.py
 
-      - name: Download WSF from GitHub Release
+      - name: Download and validate the Weekly School File
+        id: wsf
         env:
           GH_TOKEN: ${{ github.token }}
+          WSF_RELEASE_DATE: ${{ inputs.wsf_release_date }}
         run: |
-          mkdir -p /tmp/wsf
-          gh release download wsf-current \
-            --pattern "schfile_access_format_*.zip" \
-            --dir /tmp/wsf \
-            --repo ${{ github.repository }}
-          WSF_ZIP=$(ls /tmp/wsf/schfile_access_format_*.zip | head -1)
-          WSF_DATE=$(basename "$WSF_ZIP" | grep -oP '\d{8}' | head -1)
-          WSF_DATE_ISO="${WSF_DATE:0:4}-${WSF_DATE:4:2}-${WSF_DATE:6:2}"
-          mkdir -p "data/raw/weekly_school_file/${WSF_DATE_ISO}/access"
-          mv "$WSF_ZIP" "data/raw/weekly_school_file/${WSF_DATE_ISO}/access/"
+          if [[ -n "$WSF_RELEASE_DATE" ]]; then
+            python scripts/download_weekly_school_file.py --from-release --repo "$GITHUB_REPOSITORY" --date "$WSF_RELEASE_DATE"
+          else
+            python scripts/download_weekly_school_file.py
+          fi
 
       - name: Download IPEDS year-cache from GitHub Release
         env:
@@ -76,13 +86,32 @@ jobs:
       - name: Run tests
         run: python -m pytest tests/ -q
 
+      - name: Build and validate publication bundle
+        run: |
+          python scripts/build_publication_bundle.py | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload staging bundle
+        if: ${{ inputs.validate_only || inputs.sheet_id }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: closure-publication-preview
+          path: data/derived/publication_staging/
+
       - name: Push closure list to Google Sheet
+        if: ${{ !inputs.validate_only }}
         env:
           CLOSURE_LIST_SHEET_ID: ${{ inputs.sheet_id || secrets.CLOSURE_LIST_SHEET_ID }}
         run: python scripts/push_to_gsheet.py --sheet "$CLOSURE_LIST_SHEET_ID"
 
+      - name: Archive the edition used for the live refresh
+        if: ${{ !inputs.validate_only && !inputs.sheet_id && !inputs.wsf_release_date }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WSF_PATH: ${{ steps.wsf.outputs.path }}
+        run: python scripts/download_weekly_school_file.py --archive "$WSF_PATH" --repo "$GITHUB_REPOSITORY"
+
       - name: Open issue if new closures detected
-        if: ${{ !inputs.sheet_id }}
+        if: ${{ !inputs.validate_only && !inputs.sheet_id }}
         uses: actions/github-script@v7
         with:
           script: |
@@ -102,7 +131,7 @@ jobs:
             }
 
       - name: Open issue on pipeline failure
-        if: ${{ failure() && !inputs.sheet_id }}
+        if: ${{ failure() && !inputs.validate_only && !inputs.sheet_id }}
         uses: actions/github-script@v7
         with:
           script: |

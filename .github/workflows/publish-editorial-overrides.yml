@@ -7,6 +7,14 @@ on:
         description: "Optional staging Sheet ID. When set, reads/writes there and commits nothing."
         required: false
         default: ""
+      wsf_release_date:
+        description: "Optional exact Access edition reviewed by editors (YYYY-MM-DD). Defaults to the newest release asset."
+        type: string
+        default: ""
+
+concurrency:
+  group: closure-tracker-publication
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -34,20 +42,16 @@ jobs:
       - name: Download FSA weekly closed-school search file
         run: python scripts/download_weekly_closed_school_search_file.py
 
-      - name: Download WSF from GitHub Release
+      - name: Download and validate the reviewed Weekly School File
         env:
           GH_TOKEN: ${{ github.token }}
+          WSF_RELEASE_DATE: ${{ inputs.wsf_release_date }}
         run: |
-          mkdir -p /tmp/wsf
-          gh release download wsf-current \
-            --pattern "schfile_access_format_*.zip" \
-            --dir /tmp/wsf \
-            --repo ${{ github.repository }}
-          WSF_ZIP=$(ls /tmp/wsf/schfile_access_format_*.zip | head -1)
-          WSF_DATE=$(basename "$WSF_ZIP" | grep -oP '\d{8}' | head -1)
-          WSF_DATE_ISO="${WSF_DATE:0:4}-${WSF_DATE:4:2}-${WSF_DATE:6:2}"
-          mkdir -p "data/raw/weekly_school_file/${WSF_DATE_ISO}/access"
-          mv "$WSF_ZIP" "data/raw/weekly_school_file/${WSF_DATE_ISO}/access/"
+          args=(--from-release --repo "$GITHUB_REPOSITORY")
+          if [[ -n "$WSF_RELEASE_DATE" ]]; then
+            args+=(--date "$WSF_RELEASE_DATE")
+          fi
+          python scripts/download_weekly_school_file.py "${args[@]}"
 
       - name: Download IPEDS year-cache from GitHub Release
         env:

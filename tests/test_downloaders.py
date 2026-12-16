@@ -48,8 +48,12 @@ GOOD_ZIP = make_zip({"WKCLOSED.xlsx": b"fake xlsx content"})
 GOOD_ZIP_HASH = sha256_bytes(GOOD_ZIP)
 GOOD_MEMBERS = {"WKCLOSED.xlsx": sha256_bytes(b"fake xlsx content")}
 
-SCHOOL_ZIP = make_zip({"schfile_access.dat": b"record" * 100})
-SCHOOL_ZIP_HASH = sha256_bytes(SCHOOL_ZIP)
+WSF_DATE = "2026-11-05"
+SCHOOL_ZIP = make_zip({
+    f"schfile_extract_rectype_{kind}_20261105.dat": kind.encode() + b" " * 548 + b"\r\n"
+    for kind in ("01", "06", "11")
+})
+DATABASE_ZIP = make_zip({"schfile_extract_20261105.dat": b"01" + b" " * 548 + b"\r\n"})
 
 
 # ---------------------------------------------------------------------------
@@ -316,9 +320,9 @@ class TestClosedSchoolDownloader:
 # ---------------------------------------------------------------------------
 
 MOCK_SCHOOL_SEARCH = json.dumps([
-    {"docType": "SCHOOL_FILE_ACCESS", "fileName": "schfile_access_format_20261105.dat.zip",
+    {"docType": "SCHOOL_FILE_WEEKLY", "fileName": "schfile_access_format_20261105.dat",
      "docStorageId": "SCH001", "procDate": "2026-11-05"},
-    {"docType": "SCHOOL_FILE_DATABASE", "fileName": "schfile_extract_20261105.dat.zip",
+    {"docType": "SCHOOL_FILE_WEEKLY", "fileName": "schfile_extract_20261105.dat",
      "docStorageId": "SCH002", "procDate": "2026-11-05"},
 ]).encode("utf-8")
 
@@ -332,13 +336,10 @@ class TestWeeklySchoolDownloader:
             SCHOOL_ZIP,
             {"content-disposition": 'attachment; filename="schfile_access_format_20261105.dat.zip"'},
         )
-        with patch("_download_utils.urllib.request.urlopen", side_effect=[search_resp, dl_resp]):
+        with patch("_download_utils.urllib.request.urlopen", side_effect=[search_resp, dl_resp]) as request:
             with patch("sys.argv", [
                 "dl",
-                "--search-url", "https://mock.example/school-search",
-                "--format", "access",
                 "--output-folder", str(tmp_path),
-                "--download-url", "https://mock.example/download",
             ]):
                 rc = mod.main()
 
@@ -346,13 +347,19 @@ class TestWeeklySchoolDownloader:
         saved = list(tmp_path.rglob("*.zip"))
         assert len(saved) == 1
         assert "access" in str(saved[0])
+        search, download = (call.args[0] for call in request.call_args_list)
+        assert search.full_url == f"{mod.BASE_URL}/search/recent/access-db"
+        assert download.full_url == f"{mod.BASE_URL}/download/{WSF_DATE}"
+        assert json.loads(download.data) == {"fileType": "ACCESS"}
+        meta = json.loads(saved[0].with_name(saved[0].stem + "_metadata.json").read_text())
+        assert meta["record_counts"] == {"01": 1, "06": 1, "11": 1}
 
     def test_database_format_download(self, tmp_path):
         import download_weekly_school_file as mod
 
         search_resp = _make_mock_response(MOCK_SCHOOL_SEARCH)
         dl_resp = _make_mock_response(
-            SCHOOL_ZIP,
+            DATABASE_ZIP,
             {"content-disposition": 'attachment; filename="schfile_extract_20261105.dat.zip"'},
         )
         with patch("_download_utils.urllib.request.urlopen", side_effect=[search_resp, dl_resp]):
@@ -422,3 +429,49 @@ class TestWeeklySchoolDownloader:
                 rc = mod.main()
         assert rc == 0
         assert not list(tmp_path.rglob("*.zip"))
+
+    def test_fsa_uses_newest_dated_entry_with_matching_filename(self, monkeypatch):
+        import download_weekly_school_file as mod
+
+        rows = [
+            {"procDate": "2026-11-05", "fileName": "schfile_access_format_20261105.dat"},
+            {"procDate": "2026-12-17", "fileName": "schfile_access_format_20270101.dat"},
+            {"procDate": "2026-12-10", "fileName": "schfile_access_format_20261210.dat"},
+        ]
+        monkeypatch.setattr(mod, "request_report", lambda *args: (json.dumps(rows).encode(), {}))
+        monkeypatch.setattr(sys, "argv", ["dl", "--dry-run"])
+        edition, _, _ = mod.fetch_fsa(mod.parse_args())
+        assert edition.isoformat() == "2026-12-10"
+
+    def test_release_selects_newest_valid_date_or_explicit_fallback(self):
+        import datetime as dt
+        import download_weekly_school_file as mod
+
+        files = mod.dated_files([
+            "schfile_access_format_20261105.dat.zip",
+            "schfile_access_format_20261210.dat.zip",
+            "schfile_access_format_20261299.dat.zip",
+            "source.zip",
+        ], "access")
+        assert mod.pick_date(files, None) == dt.date(2026, 12, 10)
+        assert mod.pick_date(files, dt.date(2026, 11, 5)) == dt.date(2026, 11, 5)
+        with pytest.raises(ValueError, match="unavailable"):
+            mod.pick_date(files, dt.date(2026, 12, 3))
+
+    def test_rejects_wrong_member_date(self):
+        import datetime as dt
+        import download_weekly_school_file as mod
+
+        with pytest.raises(ZipValidationError, match="member names"):
+            mod.validate_edition(SCHOOL_ZIP, dt.date(2026, 12, 10), "access")
+
+    def test_retries_temporary_http_error(self):
+        from urllib.error import HTTPError
+        import download_weekly_school_file as mod
+
+        response = (b"{}", {})
+        unavailable = HTTPError("https://example.test", 503, "Unavailable", {}, None)
+        with patch.object(mod, "post_json", side_effect=[unavailable, response]) as request:
+            with patch.object(mod.time, "sleep"):
+                assert mod.request_report("https://example.test", {}) == response
+        assert request.call_count == 2
