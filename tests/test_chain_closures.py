@@ -52,8 +52,8 @@ def test_pending_ownership_cluster_preserves_publication_and_explicit_approval_g
         "chain_candidate_id": madison["chain_candidate_id"],
         "chain_member_event_ids": " ".join(r["closure_event_id"] for r in events[:3]),
         "chain_name": "ITT Technical Institute", "chain_geography": "Multistate",
-        "chain_evidence_url": ITT_EVIDENCE, "chain_enrollment": "29672",
-        "chain_enrollment_year": "2016", "chain_enrollment_measure": "active_students",
+        "chain_evidence_url": ITT_EVIDENCE, "chain_enrollment": 29672,
+        "chain_enrollment_year": 2016, "chain_enrollment_measure": "active_students",
         "chain_enrollment_source": ITT_EVIDENCE,
     }])[0]
     apply_chain_decisions(events, [approval])
