@@ -48,6 +48,7 @@ YEAR_CACHE_DIR = (
 )
 # Pre-2014 years rebuilt from NCES HD/EFFY archives (build_ipeds_history_cache.py).
 HISTORY_CACHE_DIR = PROJECT / "data" / "inputs" / "ipeds" / "history_year_cache"
+PARENT_AFFILIATIONS_2013 = PROJECT / "data" / "manual" / "external" / "ipeds_hd2013_parent_affiliations.csv"
 DERIVED = PROJECT / "data" / "derived"
 
 MISSING_CODES: frozenset[str] = frozenset({"-2", "-3", ""})
@@ -144,6 +145,8 @@ def load_year_cache(cache_dir: Path) -> list[dict]:
     files = sorted(cache_dir.glob("ipeds_financial_health_year_*.csv")) + sorted(
         cache_dir.glob("ipeds_history_year_*.csv")
     )
+    with PARENT_AFFILIATIONS_2013.open(encoding="utf-8", newline="") as fh:
+        parents_2013 = {row["unitid"]: (row["parent_id"], row["parent_name"]) for row in csv.DictReader(fh)}
     for f in files:
         with f.open(encoding="utf-8-sig", newline="") as fh:
             for raw in csv.DictReader(fh):
@@ -156,6 +159,11 @@ def load_year_cache(cache_dir: Path) -> list[dict]:
                     continue
                 if not year.isdigit():
                     continue
+                parent_id = (raw.get("id_number_multi") or "").strip()
+                parent_name = (raw.get("name_multi") or "").strip()
+                if year == "2013" and not parent_id and unitid in parents_2013:
+                    # The originally archived cache predates the addition of F1SYSCOD.
+                    parent_id, parent_name = parents_2013[unitid]
                 rows.append({
                     "opeid8":                    opeid,
                     "opeid6":                    opeid[:6],
@@ -170,6 +178,8 @@ def load_year_cache(cache_dir: Path) -> list[dict]:
                     "enrollment_headcount_total": (raw.get("enrollment_headcount_total") or "").strip(),
                     "size":                      (raw.get("size")                      or "").strip(),
                     "highest_degree":            (raw.get("highest_degree")            or "").strip(),
+                    "ipeds_parent_id":           parent_id,
+                    "ipeds_parent_name":         parent_name,
                     # HD STATUS (A/N/R/M active; C combined; D closed; G child)
                     # and CYACTIVE-style flag (1 = active in the year).
                     "status":                    (raw.get("status")                    or "").strip(),
@@ -192,7 +202,16 @@ def build_opeid8_index(rows: list[dict]) -> dict[tuple[str, str], dict]:
             index[key] = row
     for key, unitids in multi.items():
         if len(unitids) > 1:
-            index[key]["_multi_unitid"] = True
+            index[key] = {**index[key], "_multi_unitid": True}
+    parents = defaultdict(set)
+    for row in rows:
+        key = (row["opeid8"], row["year"])
+        if key in index and index[key].get("_multi_unitid"):
+            parents[key].add(row.get("ipeds_parent_id", ""))
+    for key, ids in parents.items():
+        if len(ids) != 1:
+            index[key]["ipeds_parent_id"] = ""
+            index[key]["ipeds_parent_name"] = ""
     return index
 
 
@@ -268,6 +287,8 @@ ENRICHED_FIELDS = [
     # OPEID6 never reports after the closure year did not continue operating.
     "ipeds_opeid6_last_year",
     "ipeds_cache_max_year",
+    "ipeds_parent_id",
+    "ipeds_parent_name",
     # true when the matched UNITID has IPEDS STATUS = C (combined with another
     # institution) in the closure year or later — a structured merger signal.
     "ipeds_combined_after_closure",
@@ -410,6 +431,7 @@ def enrich_closure_records(
         }
 
         match: dict | None = None
+        affiliation: dict = {}
         method               = "no_match"
         review_reason        = ""
         opeid6_candidates_str = ""
@@ -430,6 +452,7 @@ def enrich_closure_records(
                 if row is None:
                     continue
                 if row.get("_multi_unitid"):
+                    affiliation = row
                     method = "review_opeid8_multi_unitid"
                     review_reason = f"OPEID8 {opeid8} maps to multiple UNITIDs in {yr}"
                 else:
@@ -457,6 +480,10 @@ def enrich_closure_records(
                     break
 
         ipeds = _ipeds_from_row(match) if match else _empty_ipeds()
+        parent = match or affiliation
+        parent_id = parent.get("ipeds_parent_id", "")
+        if not parent_id.isdigit() or int(parent_id) == 0:
+            parent_id = ""
         enrollment_year = str(match["year"]) if match and ipeds["enrollment_headcount_total"] else ""
         if match and not enrollment_year and enrollment_by_unitid_year:
             # Keep the identity match and its characteristics. Only enrollment
@@ -476,6 +503,8 @@ def enrich_closure_records(
             "match_method":           method,
             "ipeds_opeid6_last_year": str((opeid6_last_year or {}).get(opeid6, "")),
             "ipeds_cache_max_year":   str(cache_max_year or ""),
+            "ipeds_parent_id": parent_id,
+            "ipeds_parent_name": parent.get("ipeds_parent_name", "") if parent_id else "",
             "ipeds_combined_after_closure": "true" if (
                 match and closed_yr is not None and any(
                     y >= closed_yr - 1 for y in (combined_years or {}).get(match.get("unitid", ""), ())

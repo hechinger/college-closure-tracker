@@ -47,6 +47,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_ipeds_crosswalk import ENRICHED_FIELDS
+from chain_closures import (
+    CHAIN_CONTEXT, CHAIN_RESULT_FIELDS, CHAIN_REVIEW_FIELDS,
+    apply_chain_decisions, chain_decision_error, flag_candidates,
+)
 
 PROJECT  = Path(__file__).resolve().parent.parent
 DERIVED  = PROJECT / "data" / "derived"
@@ -142,7 +146,7 @@ EVENTS_FIELDS = ENRICHED_FIELDS + [
     "evidence_fingerprint",
     "closure_type",
     "closure_type_basis",
-]
+] + list(CHAIN_CONTEXT + CHAIN_RESULT_FIELDS + CHAIN_REVIEW_FIELDS)
 
 # Tokens that mark a record_holder_desc as a government body / agency,
 # not another institution. Matched against lowercased individual words.
@@ -340,6 +344,8 @@ def _load_overrides(path: Path) -> dict[str, dict]:
                       file=sys.stderr)
                 continue
             if status != "resolved":
+                continue
+            if row.get("chain_action") and not ctype and not row.get("publication_decision"):
                 continue
             if not (event_id or opeid8) or not ctype or not basis:
                 print(f"  WARNING: overrides row {i} skipped (resolved row missing event/OPEID, type, or basis)",
@@ -975,6 +981,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--no-overrides", action="store_true",
                         help="Skip loading editorial overrides even if the default file exists")
+    parser.add_argument("--queue-chain-review", action="store_true",
+                        help="Surface stale chain decisions during the weekly review refresh")
     parser.add_argument(
         "--auto-baseline-csv", type=Path, default=AUTO_BASELINE_DEFAULT,
         help=f"Frozen base-table event IDs eligible for automatic publication (default: {AUTO_BASELINE_DEFAULT})",
@@ -1054,11 +1062,16 @@ def main(argv: list[str] | None = None) -> int:
         print("No RT11 CSV found; record-custody context unavailable.")
 
     overrides: dict[str, dict] | None = None
+    chain_decisions = []
     if not args.no_overrides:
         overrides_path = args.overrides_csv or OVERRIDES_DEFAULT
         if overrides_path.exists():
             print(f"Loading editorial overrides from {overrides_path.name} ...")
             overrides = _load_overrides(overrides_path)
+            chain_decisions = [
+                row for row in _load_csv(overrides_path)
+                if row.get("review_status") in {"resolved", "needs_re_review"} and row.get("chain_action")
+            ]
             print(f"  {len(overrides):,} resolved editorial decisions")
         else:
             print("No editorial overrides file found; skipping.")
@@ -1089,6 +1102,15 @@ def main(argv: list[str] | None = None) -> int:
         fh_closures=fh_closures,
         hechinger_tracker=hechinger_tracker,
     )
+    try:
+        for decision in chain_decisions:
+            if error := chain_decision_error(decision):
+                raise ValueError(error)
+        flag_candidates(classified, 2008, 2026)
+        apply_chain_decisions(classified, chain_decisions, strict=not args.queue_chain_review)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     if args.freeze_auto_baseline:
         frozen = sorted(

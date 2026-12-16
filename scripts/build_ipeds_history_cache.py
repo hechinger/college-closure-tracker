@@ -40,6 +40,7 @@ CACHE_FIELDS = [
     "level", "control", "sector", "highest_degree",
     "enrollment_headcount_total", "size",
     "status", "is_active", "date_closed",
+    "id_number_multi", "name_multi",
 ]
 
 
@@ -130,6 +131,8 @@ def build_year(year: int, hd_rows: list[dict[str, str]], effy: dict[str, str]) -
             "status": _status(r.get("CYACTIVE", ""), r.get("NEWID", ""), r.get("CLOSEDAT", "")),
             "is_active": r.get("CYACTIVE", "") or "1",
             "date_closed": r.get("CLOSEDAT", "") or "-2",
+            "id_number_multi": r.get("F1SYSCOD", ""),
+            "name_multi": r.get("F1SYSNAM", ""),
         })
     return out
 

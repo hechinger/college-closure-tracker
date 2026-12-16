@@ -204,3 +204,10 @@ python scripts/classify_closure_events.py
 python scripts/build_publication_bundle.py      # local tables + validation, no Sheet writes
 python scripts/benchmark_sheeo_method.py        # SHEEO replication + reconciliation
 ```
+
+## Chain and system shutdowns
+
+- The review screen links different main-location federal school IDs within a historical IPEDS parent organization, with a gap of at most 30 days between consecutive federal closure dates. It keeps existing publication decisions in place until an editor confirms the scope of the shutdown in `overrides`. Shared ownership alone can also flag separately operated institutions. Use source documentation to identify the specific members and to distinguish a shutdown from a consolidation where instruction continued.
+- Record a confirmed group on one otherwise publishable institution row with `chain_action=group`, all verified member event IDs, a public name, geography and an evidence URL. The publisher retains the member rows in the ledger and counts the approved event once. If the evidence fingerprint or candidate membership changes, publishing requires another review. Record a documented separate closure with `chain_action=keep_separate`.
+- Use a verified group-wide headcount with its measure, source year and link. If using IPEDS, verify UNITID membership and use one reporting year. A student enrolled at multiple IPEDS reporting institutions may be counted at each. Use `Multistate` for events that cannot be attributed to one state. The national chart counts them once and the state map excludes them from its rates.
+- `data/manual/external/ipeds_hd2013_parent_affiliations.csv` supplements existing 2013 caches by exact UNITID using the numeric `F1SYSCOD` and `F1SYSNAM` fields from [NCES IPEDS HD2013](https://nces.ed.gov/ipeds/datacenter/DataFiles.aspx). Later years use the parent organization fields in their year-cache files. Earlier loaded files lack a usable numeric parent ID for this screen.

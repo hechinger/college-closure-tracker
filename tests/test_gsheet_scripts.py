@@ -237,7 +237,11 @@ class TestTabColumns:
 
 class TestPublishedSchema:
     def test_exact_column_count(self):
-        assert len(pgs._PUBLIC_COLS) == 24
+        assert len(pgs._PUBLIC_COLS) == 29
+        assert pgs._PUBLIC_COLS[-5:] == [
+            "chain_closure_id", "chain_evidence_url", "enrollment_measure",
+            "enrollment_source_year", "enrollment_source_url",
+        ]
 
     def test_first_12_columns_in_order(self):
         expected = [
