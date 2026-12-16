@@ -1,236 +1,254 @@
 #!/usr/bin/env python3
-"""Download the FSA Weekly School File in Access or database-readable format.
-
-The Weekly School File is broader than the closed-school search file: it covers
-all Title IV-participating schools and includes closure and reinstatement fields
-needed to verify closed-school records.
-
-IMPORTANT — endpoint discovery
--------------------------------
-The FSA Partner Connect API endpoint for this file is NOT the same as the
-closed-school search endpoint and must not be assumed from that pattern.
-Inspect real browser requests against:
-  https://fsapartners.ed.gov/additional-resources/reports/weekly-school-file
-and supply the confirmed search URL via --search-url.
-
-Idempotency rules
------------------
-- Same outer ZIP already on disk          → no-op, exit 0
-- Different outer ZIP, identical members  → recorded as equivalent, exit 0
-- Same doc_id, different member content   → hard failure, exit 1 (manual review)
-- Not seen before                         → save and exit 0
-"""
+"""Fetch and validate FSA's Weekly School File, or reuse a dated GitHub asset."""
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
 import json
+import os
+import re
+import subprocess
 import sys
+import tempfile
+import time
+import zipfile
+from io import BytesIO
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
 from _download_utils import (
-    IdempotencyOutcome,
-    ZipValidationError,
-    check_idempotency,
-    filename_from_headers,
-    post_json,
-    sha256_bytes,
-    validate_zip,
-    write_metadata,
+    IdempotencyOutcome, ZipValidationError, check_idempotency, filename_from_headers,
+    post_json, sha256_bytes, validate_zip, write_metadata,
 )
 
-DOWNLOAD_URL = "https://user-api.fsapartners.ed.gov/reports/download"
+BASE_URL = "https://sfs.fsapartners.ed.gov/school-file"
 REFERER = "https://fsapartners.ed.gov/additional-resources/reports/weekly-school-file"
-
-# Keywords used to identify each format in docType or filename fields.
-FORMAT_KEYWORDS = {
-    "access": ("access", "schfile_access"),
-    "database": ("extract", "database", "schfile_extract"),
+FORMATS = {
+    "access": ("access-db", "ACCESS", "schfile_access_format"),
+    "database": ("extract", "EXTRACT", "schfile_extract"),
 }
-
-PROJECT_ROOT = Path(__file__).parent.parent
-DEFAULT_OUTPUT_FOLDER = PROJECT_ROOT / "data" / "raw" / "weekly_school_file"
+RELEASE = "wsf-current"
+DEFAULT_OUTPUT_FOLDER = Path(__file__).resolve().parent.parent / "data/raw/weekly_school_file"
+RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
+ACCESS_RECORD_PARSERS = ("01", "06", "11")
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument(
-        "--search-url",
-        required=True,
-        help=(
-            "FSA Partner Connect search endpoint for the Weekly School File. "
-            "Must be confirmed from real browser traffic — do not guess from "
-            "the closed-school endpoint."
-        ),
-    )
-    p.add_argument(
-        "--format",
-        choices=["access", "database"],
-        required=True,
-        help="'access' = fixed-width Access-format ZIP; 'database' = database-readable ZIP.",
-    )
-    p.add_argument(
-        "--download-url",
-        default=DOWNLOAD_URL,
-        help="Override the FSA download endpoint.",
-    )
-    p.add_argument(
-        "--output-folder",
-        type=Path,
-        default=DEFAULT_OUTPUT_FOLDER,
-        help="Root folder; file is saved under {output-folder}/{proc_date}/{format}/.",
-    )
-    p.add_argument(
-        "--doc-type",
-        default=None,
-        help=(
-            "Override the docType sent to the download endpoint. "
-            "If omitted, the value from the search response is used."
-        ),
-    )
-    p.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Fetch metadata only; do not write files.",
-    )
-    return p.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--format", choices=FORMATS, default="access")
+    parser.add_argument("--search-url", help="Override the FSA metadata URL")
+    parser.add_argument("--download-url", help="Override the base URL for date-based downloads")
+    parser.add_argument("--output-folder", type=Path, default=DEFAULT_OUTPUT_FOLDER)
+    parser.add_argument("--dry-run", action="store_true", help="Look up metadata only")
+    parser.add_argument("--repo", help="GitHub OWNER/REPO for release operations")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--from-release", action="store_true", help="Reuse the latest valid release asset")
+    source.add_argument("--archive", type=Path, metavar="ZIP", help="Validate and archive a local Access ZIP")
+    parser.add_argument("--date", type=dt.date.fromisoformat, help="Select an exact source date")
+    args = parser.parse_args()
+    if args.from_release or args.archive:
+        if not args.repo or args.format != "access":
+            parser.error("Release operations require --repo and Access format")
+    return args
 
 
-def search_reports(search_url: str) -> list[dict]:
-    body, _ = post_json(search_url, {}, referer=REFERER)
-    results = json.loads(body.decode("utf-8"))
+def request_report(url: str, payload: dict) -> tuple[bytes, dict]:
+    for attempt in range(3):
+        try:
+            return post_json(url, payload, referer=REFERER, timeout=45)
+        except (URLError, TimeoutError) as exc:
+            if attempt == 2 or isinstance(exc, HTTPError) and exc.code not in RETRYABLE_STATUS:
+                raise
+            print(f"FSA request failed temporarily: {exc}; retrying.", file=sys.stderr)
+            time.sleep(2 ** (attempt + 1))
+
+
+def filename_for(fmt: str, source_date: dt.date) -> str:
+    return f"{FORMATS[fmt][2]}_{source_date:%Y%m%d}.dat.zip"
+
+
+def dated_files(names, fmt: str) -> dict[dt.date, str]:
+    """Select date-stamped federal filenames, ignoring other release assets."""
+    pattern = re.compile(rf"{FORMATS[fmt][2]}_(\d{{8}})\.dat\.zip")
+    files = {}
+    for name in names:
+        match = pattern.fullmatch(name)
+        if match:
+            try:
+                files[dt.date.fromisoformat(match[1])] = name
+            except ValueError:
+                continue
+    return files
+
+
+def pick_date(files: dict[dt.date, str], specified: dt.date | None) -> dt.date:
+    if specified is not None and specified not in files:
+        raise ValueError(f"Requested Weekly School File edition {specified} is unavailable.")
+    if not files:
+        raise ValueError("No valid dated Weekly School File was listed.")
+    return specified or max(files)
+
+
+def fetch_fsa(args: argparse.Namespace) -> tuple[dt.date, bytes | None, dict]:
+    route, file_type, _ = FORMATS[args.format]
+    search_url = args.search_url or f"{BASE_URL}/search/recent/{route}"
+    body, _ = request_report(search_url, {})
+    results = json.loads(body)
     if not isinstance(results, list) or not results:
-        raise RuntimeError(
-            "Weekly school file search returned an empty or unexpected response.\n"
-            f"  URL: {search_url}\n"
-            "Check that --search-url points to the correct FSA endpoint."
+        raise ValueError("FSA Weekly School File metadata was empty or unexpected.")
+    valid_entries = {}
+    for entry in results:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("fileName", ""))
+        name = name if name.endswith(".zip") else f"{name}.zip"
+        for date, _ in dated_files([name], args.format).items():
+            if entry.get("procDate") == date.isoformat():
+                valid_entries[date] = entry
+    edition = pick_date(valid_entries, args.date)
+    entry = valid_entries[edition]
+    download_url = f"{(args.download_url or BASE_URL + '/download').rstrip('/')}/{edition}"
+    provenance = {
+        "search_url": search_url,
+        "download_url": download_url,
+        "doc_storage_id": entry.get("docStorageId", ""),
+        "doc_type": entry.get("docType", ""),
+    }
+    if args.dry_run:
+        return edition, None, provenance
+    data, headers = request_report(download_url, {"fileType": file_type})
+    filename = filename_for(args.format, edition)
+    reported = filename_from_headers(headers, filename)
+    if reported not in {filename, filename.removesuffix(".zip")}:
+        raise ValueError(f"FSA sent filename {reported!r}; expected {filename!r}.")
+    return edition, data, provenance
+
+
+def release_assets(repo: str) -> dict[str, dict]:
+    result = subprocess.check_output(
+        ["gh", "release", "view", RELEASE, "--repo", repo, "--json", "assets"],
+        text=True, encoding="utf-8",
+    )
+    return {asset["name"]: asset for asset in json.loads(result)["assets"]}
+
+
+def fetch_release_file(repo: str, name: str) -> bytes:
+    return subprocess.check_output(
+        ["gh", "release", "download", RELEASE, "--repo", repo, "--pattern", name, "--output", "-"]
+    )
+
+
+def validate_edition(data: bytes, edition: dt.date, fmt: str) -> tuple[dict, dict]:
+    members = validate_zip(data)
+    date_suffix = f"_{edition:%Y%m%d}.dat"
+    if not members or any(not name.endswith(date_suffix) for name in members):
+        raise ZipValidationError(f"ZIP member names do not match edition {edition}.")
+    if fmt == "database":
+        if set(members) != {filename_for(fmt, edition).removesuffix(".zip")}:
+            raise ZipValidationError("Unexpected member in Weekly School File database ZIP.")
+        return members, {}
+
+    from parse_federal_sources import parse_wsf_rectype01, parse_wsf_rectype06, parse_wsf_rectype11
+
+    parsers = dict(zip(ACCESS_RECORD_PARSERS, (
+        parse_wsf_rectype01, parse_wsf_rectype06, parse_wsf_rectype11,
+    )))
+    counts = {}
+    with zipfile.ZipFile(BytesIO(data)) as archive:
+        for record_type in parsers:
+            member = f"schfile_extract_rectype_{record_type}{date_suffix}"
+            if member not in members:
+                raise ZipValidationError(f"Missing {member}.")
+            with archive.open(member) as records:
+                count = 0
+                for row in records:
+                    record = row.rstrip(b"\r\n")
+                    if len(record) != 550 or not record.startswith(record_type.encode("ascii")):
+                        raise ZipValidationError(f"Invalid fixed-width record in {member}, row {count + 1}.")
+                    count += 1
+                if not count:
+                    raise ZipValidationError(f"Empty Weekly School File member {member}.")
+                counts[record_type] = count
+
+    with tempfile.TemporaryDirectory() as folder:
+        temporary_zip = Path(folder) / filename_for(fmt, edition)
+        temporary_zip.write_bytes(data)
+        for record_type, parser in parsers.items():
+            if len(parser(temporary_zip, edition.isoformat())) != counts[record_type]:
+                raise ZipValidationError(f"RT{record_type} parser did not read all expected rows.")
+    return members, counts
+
+
+def archive_release(args: argparse.Namespace) -> None:
+    path = args.archive
+    edition = pick_date(dated_files([path.name], "access"), args.date)
+    data = path.read_bytes()
+    members, counts = validate_edition(data, edition, "access")
+    if path.name in release_assets(args.repo):
+        stored = fetch_release_file(args.repo, path.name)
+        if stored != data and validate_zip(stored) != members:
+            raise ValueError(f"Release already has different content for {edition}.")
+        print(f"Release already has {path.name}; existing asset retained.")
+    else:
+        subprocess.run(
+            ["gh", "release", "upload", RELEASE, str(path), "--repo", args.repo], check=True,
         )
-    return results
+    report_edition(path, edition, "GitHub release", sha256_bytes(data), counts)
 
 
-def pick_format(results: list[dict], fmt: str) -> dict:
-    """Select the report entry matching *fmt* from the search results."""
-    keywords = FORMAT_KEYWORDS[fmt]
-
-    def matches(item: dict) -> bool:
-        haystack = " ".join([
-            str(item.get("docType", "")),
-            str(item.get("fileName", "")),
-            str(item.get("title", "")),
-        ]).lower()
-        return any(kw in haystack for kw in keywords)
-
-    candidates = [r for r in results if matches(r)]
-    if not candidates:
-        available = [
-            {k: r.get(k) for k in ("docType", "fileName", "procDate", "docStorageId")}
-            for r in results
-        ]
-        raise RuntimeError(
-            f"No search result matched format '{fmt}' (keywords: {keywords}).\n"
-            f"Available entries:\n{json.dumps(available, indent=2)}\n"
-            "Adjust --format or supply --doc-type to override."
-        )
-    # Prefer the most recent by procDate then docStorageId.
-    return max(candidates, key=lambda r: (str(r.get("procDate", "")), str(r.get("docStorageId", ""))))
-
-
-def download_report(download_url: str, doc_type: str, doc_storage_id: str) -> tuple[bytes, dict]:
-    payload = {"docType": doc_type, "docStorageId": doc_storage_id}
-    return post_json(download_url, payload, referer=REFERER)
+def report_edition(path: Path, edition: dt.date, source: str, checksum: str, counts: dict) -> None:
+    types = ", ".join(f"RT{tag} {count:,}" for tag, count in counts.items())
+    message = f"Weekly School File {edition} ({source}) | SHA-256 `{checksum}`"
+    if types:
+        message += f" | {types}"
+    print(message)
+    if summary := os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(summary, "a", encoding="utf-8") as out:
+            out.write(f"- {message}\n")
+    if outputs := os.getenv("GITHUB_OUTPUT"):
+        with open(outputs, "a", encoding="utf-8") as out:
+            out.write(f"path={path}\ndate={edition}\n")
 
 
 def main() -> int:
     args = parse_args()
-
-    print(f"Searching Weekly School File ({args.format} format)…")
-    results = search_reports(args.search_url)
-    print(f"  {len(results)} result(s) returned.")
-
     try:
-        entry = pick_format(results, args.format)
-    except RuntimeError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        if args.archive:
+            archive_release(args)
+            return 0
+        if args.from_release:
+            files = dated_files(release_assets(args.repo), args.format)
+            edition = pick_date(files, args.date)
+            data = None if args.dry_run else fetch_release_file(args.repo, files[edition])
+            source = "GitHub release"
+            provenance = {"github_repo": args.repo, "github_release": RELEASE}
+        else:
+            edition, data, provenance = fetch_fsa(args)
+            source = "FSA"
+        filename = filename_for(args.format, edition)
+        if data is None:
+            print(f"Weekly School File {edition} ({source}): {filename}")
+            return 0
+
+        members, counts = validate_edition(data, edition, args.format)
+        checksum = sha256_bytes(data)
+        destination = args.output_folder / edition.isoformat() / args.format / filename
+        metadata = destination.with_name(destination.stem + "_metadata.json")
+        outcome = check_idempotency(destination, checksum, members, edition.isoformat(), metadata_path=metadata)
+        if outcome == IdempotencyOutcome.NEW:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(data)
+            write_metadata(metadata, {
+                **provenance, "source_type": "weekly_school_file", "format": args.format,
+                "proc_date": edition.isoformat(), "filename": filename, "byte_size": len(data),
+                "downloaded_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "outer_sha256": checksum, "member_sha256": members, "record_counts": counts,
+            })
+        report_edition(destination, edition, source, sha256_bytes(destination.read_bytes()), counts)
+    except (ValueError, RuntimeError, OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
+        print(f"ERROR: Weekly School File: {exc}", file=sys.stderr)
         return 1
-
-    doc_id = str(entry.get("docStorageId", "")).strip()
-    proc_date = str(entry.get("procDate", "")).strip()
-    doc_type = args.doc_type or str(entry.get("docType", "")).strip()
-
-    if not doc_id:
-        print("ERROR: search response did not include a docStorageId.", file=sys.stderr)
-        return 1
-    if not doc_type:
-        print("ERROR: could not determine docType; supply --doc-type.", file=sys.stderr)
-        return 1
-
-    print(f"  docStorageId : {doc_id}")
-    print(f"  docType      : {doc_type}")
-    print(f"  procDate     : {proc_date}")
-
-    if args.dry_run:
-        print("Dry run — stopping before download.")
-        return 0
-
-    print("Downloading…")
-    body, headers = download_report(args.download_url, doc_type, doc_id)
-
-    try:
-        member_hashes = validate_zip(body)
-    except ZipValidationError as exc:
-        print(f"ERROR: downloaded body failed validation: {exc}", file=sys.stderr)
-        return 1
-
-    outer_hash = sha256_bytes(body)
-    fallback_name = f"schfile_{args.format}_{proc_date.replace('-', '') if proc_date else 'unknown'}.dat.zip"
-    filename = filename_from_headers(headers, fallback_name)
-
-    out_dir = args.output_folder / (proc_date or dt.date.today().isoformat()) / args.format
-    out_dir.mkdir(parents=True, exist_ok=True)
-    output_path = out_dir / filename
-    metadata_path = out_dir / (Path(filename).stem + "_metadata.json")
-
-    try:
-        outcome = check_idempotency(output_path, outer_hash, member_hashes, doc_id, metadata_path=metadata_path)
-    except RuntimeError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
-
-    if outcome == IdempotencyOutcome.NOOP:
-        print(f"No-op: identical file already at {output_path}")
-        return 0
-    if outcome == IdempotencyOutcome.EQUIVALENT:
-        print("Equivalent: different ZIP packaging but identical members; existing file kept.")
-        return 0
-
-    output_path.write_bytes(body)
-
-    metadata = {
-        "downloaded_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "idempotency_outcome": outcome.value,
-        "source_type": "weekly_school_file",
-        "format": args.format,
-        "doc_type": doc_type,
-        "doc_storage_id": doc_id,
-        "proc_date": proc_date,
-        "search_url": args.search_url,
-        "download_url": args.download_url,
-        "filename": filename,
-        "output_path": str(output_path).replace("\\", "/"),
-        "byte_size": len(body),
-        "outer_sha256": outer_hash,
-        "member_sha256": member_hashes,
-        "zip_members": [
-            {"name": k, "member_sha256": v}
-            for k, v in member_hashes.items()
-        ],
-    }
-    write_metadata(metadata_path, metadata)
-
-    print(f"Saved  : {output_path}")
-    print(f"Members: {list(member_hashes)}")
-    print(f"SHA-256: {outer_hash}")
     return 0
 
 
