@@ -101,7 +101,10 @@ def _effy_totals(rows: list[dict[str, str]]) -> dict[str, str]:
     for r in rows:
         is_total = r.get("EFFYLEV") == "1" or r.get("LSTUDY") == "999"
         if is_total and r.get("UNITID"):
-            totals.setdefault(r["UNITID"], r.get("EFYTOTLT", ""))
+            # Older EFFY files name the all-student grand total FYRACE24.
+            total = r.get("EFYTOTLT", r.get("FYRACE24", ""))
+            if total.isdigit():
+                totals.setdefault(r["UNITID"], total)
     return totals
 
 

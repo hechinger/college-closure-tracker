@@ -237,7 +237,7 @@ class TestTabColumns:
 
 class TestPublishedSchema:
     def test_exact_column_count(self):
-        assert len(pgs._PUBLIC_COLS) == 23
+        assert len(pgs._PUBLIC_COLS) == 24
 
     def test_first_12_columns_in_order(self):
         expected = [
@@ -1182,7 +1182,7 @@ class TestOverridesReviewContext:
 
 
 class TestHistoricalSplit:
-    """Published starts in 2007; 1996-2006 institution closures go to the historical tab."""
+    """The public window is inclusive, and earlier institutions go to history."""
 
     def _write(self, tmp_path, rows):
         p = tmp_path / "events.csv"
@@ -1203,10 +1203,16 @@ class TestHistoricalSplit:
                         closed_date_iso="2006-12-31", closed_year="2006"),
             _inst_event(opeid8="00444400", opeid6="004444", closure_event_id="fsa:00444400:2007-01-01",
                         closed_date_iso="2007-01-01", closed_year="2007"),
+            _inst_event(opeid8="00555500", opeid6="005555", closure_event_id="fsa:00555500:2008-01-01",
+                        closed_date_iso="2008-01-01", closed_year="2008"),
+            _inst_event(opeid8="00666600", opeid6="006666", closure_event_id="fsa:00666600:2026-12-31",
+                        closed_date_iso="2026-12-31", closed_year="2026"),
+            _inst_event(opeid8="00777700", opeid6="007777", closure_event_id="fsa:00777700:2027-01-01",
+                        closed_date_iso="2027-01-01", closed_year="2027"),
         ]
         current, historical = pgs._build_publication_sets(self._write(tmp_path, rows))
-        assert [r["opeid8"] for r in current] == ["00444400"]
-        assert sorted(r["opeid8"] for r in historical) == ["00222200", "00333300"]
+        assert [r["opeid8"] for r in current] == ["00666600", "00555500"]
+        assert sorted(r["opeid8"] for r in historical) == ["00222200", "00333300", "00444400"]
 
     def test_queue_drops_pre_window_pending_but_keeps_decisions(self):
         base = {"opeid6": "001002", "location_suffix": "00", "school_name": "Old", "state": "PA",

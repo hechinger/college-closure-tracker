@@ -257,6 +257,7 @@ ENRICHED_FIELDS = [
     "program_level",
     "credential_level",
     "enrollment_headcount_total",
+    "enrollment_ipeds_year",
     # IPEDS official size category (INSTSIZE): 1=Under 1,000; 2=1,000-4,999; 3=5,000-9,999; 4=10,000-19,999; 5=20,000+
     "ipeds_size_code",
     "enrollment_band",
@@ -371,6 +372,7 @@ def enrich_closure_records(
     opeid6_last_year: dict[str, int] | None = None,
     cache_max_year: int | None = None,
     combined_years: dict[str, set[int]] | None = None,
+    enrollment_by_unitid_year: dict[tuple[str, str], str] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """
     For each FSA closure record, find the best IPEDS match.
@@ -454,10 +456,23 @@ def enrich_closure_records(
                         opeid6_candidates_str = "|".join(sorted(unitids))
                     break
 
+        ipeds = _ipeds_from_row(match) if match else _empty_ipeds()
+        enrollment_year = str(match["year"]) if match and ipeds["enrollment_headcount_total"] else ""
+        if match and not enrollment_year and enrollment_by_unitid_year:
+            # Keep the identity match and its characteristics. Only enrollment
+            # can fall back to an earlier year for that exact UNITID.
+            for year in range(int(match["year"]) - 1, search_end - 1, -1):
+                value = enrollment_by_unitid_year.get((match["unitid"], str(year)), "")
+                if value:
+                    ipeds["enrollment_headcount_total"] = value
+                    enrollment_year = str(year)
+                    break
+
         # Build enriched row (all records appear here)
         enriched.append({
             **base,
-            **(_ipeds_from_row(match) if match else _empty_ipeds()),
+            **ipeds,
+            "enrollment_ipeds_year": enrollment_year,
             "match_method":           method,
             "ipeds_opeid6_last_year": str((opeid6_last_year or {}).get(opeid6, "")),
             "ipeds_cache_max_year":   str(cache_max_year or ""),
@@ -653,6 +668,10 @@ def main(argv: list[str] | None = None) -> int:
         opeid6_last_year=build_opeid6_last_year(cache_rows),
         cache_max_year=int(years_found[-1]),
         combined_years=build_combined_years(cache_rows),
+        enrollment_by_unitid_year={
+            (r["unitid"], r["year"]): r["enrollment_headcount_total"]
+            for r in cache_rows if r["enrollment_headcount_total"].isdigit()
+        },
     )
 
     enriched_path = args.out_dir / f"fsa_closure_ipeds_enriched_{args.date}.csv"

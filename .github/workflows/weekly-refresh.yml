@@ -57,10 +57,10 @@ jobs:
         run: |
           mkdir -p /tmp/ipeds-cache
           gh release download ipeds-cache-current \
-            --pattern "ipeds_year_cache.zip" \
+            --pattern "ipeds_year_cache_v2.zip" \
             --dir /tmp/ipeds-cache \
             --repo ${{ github.repository }}
-          unzip -q /tmp/ipeds-cache/ipeds_year_cache.zip -d /tmp/ipeds-cache
+          unzip -q /tmp/ipeds-cache/ipeds_year_cache_v2.zip -d /tmp/ipeds-cache
 
       - name: Run pipeline
         run: |

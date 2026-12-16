@@ -278,6 +278,22 @@ def _make_indexes(cache_rows):
 
 
 class TestEnrichClosureRecords:
+    def test_2008_enrollment_falls_back_without_changing_the_identity_year(self):
+        # Columbia Beauty School (UNITID 217916) matched in 2006.
+        # Its pre-closure headcount of 54 appears in EFFY2005.
+        closure = {
+            "opeid8": "02310300", "opeid6": "023103", "location_suffix": "00",
+            "closed_date_iso": "2008-06-01",
+        }
+        match = {"unitid": "217916", "year": "2006", "enrollment_headcount_total": ""}
+        rows, _ = enrich_closure_records(
+            [closure], {("02310300", "2006"): match}, {}, min_year=2003,
+            enrollment_by_unitid_year={("217916", "2005"): "54"},
+        )
+        assert rows[0]["ipeds_year"] == "2006"
+        assert rows[0]["enrollment_ipeds_year"] == "2005"
+        assert rows[0]["enrollment_headcount_total"] == "54"
+
 
     def test_matched_opeid8(self):
         cache = [{"opeid8": "00100200", "opeid6": "001002", "unitid": "111",

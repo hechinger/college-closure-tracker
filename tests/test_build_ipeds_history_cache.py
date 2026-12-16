@@ -50,6 +50,12 @@ def test_effy_totals_uses_total_rows_only():
     assert _effy_totals(rows) == {"100": "80", "200": "30"}
 
 
+def test_2007_effy_uses_legacy_grand_total():
+    # Brooks College, original NCES EFFY2007 all-student total row.
+    row = {"UNITID": "110176", "EFFYLEV": "1", "LSTUDY": "999", "FYRACE24": "839"}
+    assert _effy_totals([row]) == {"110176": "839"}
+
+
 def test_read_zip_prefers_original_over_revised(tmp_path):
     z = _zip(tmp_path / "EFFY2010.zip", {
         "effy2010.csv": "UNITID,EFFYLEV,EFYTOTLT\n100,1,80\n",

@@ -92,7 +92,7 @@ _PUBLIC_COLS = [
     "closure_scope", "parent_continued",
     "classification_basis", "closure_event_id",
     "fsa_closed_date_iso", "verified_closed_date_iso",
-    "date_basis", "date_evidence_url",
+    "date_basis", "date_evidence_url", "enrollment_ipeds_year",
 ]
 
 TAB_COLUMNS: dict[str, list[str]] = {
@@ -108,6 +108,7 @@ CONTROL_SHEET_LABELS = {
 
 def _sheet_control_label(value: str) -> str:
     return CONTROL_SHEET_LABELS.get(value, value)
+
 
 _OVERRIDE_PIPELINE_FIELDS = frozenset({
     "closure_event_id", "opeid8", "school_name", "state",
@@ -257,11 +258,10 @@ def _review_context(event: dict, main_close_dates: dict[str, list[str]]) -> dict
 # Publication filters
 # ---------------------------------------------------------------------------
 
-# First closure year in published/by_year/by_state/campus_closures and the
-# review queue. Earlier institution closures (back to 1996, Kelchen et al.'s
-# window; IPEDS history starts in 1995) go to the historical tab, unreviewed
-# leftovers included only once an editor decides them.
-PUBLISHED_MIN_YEAR = 2007
+# Public reporting window. Earlier institutions go to the historical tab.
+PUBLISHED_MIN_YEAR = 2008
+PUBLISHED_MAX_YEAR = 2026
+REVIEW_QUEUE_MIN_YEAR = 2007
 HISTORICAL_MIN_YEAR = 1996
 HISTORICAL_TAB = "historical_closures"
 
@@ -348,7 +348,7 @@ def _has_editorial_decision(row: dict | None) -> bool:
 def _build_overrides_queue(
     events: list[dict],
     existing_rows: list[dict] | None = None,
-    min_year: int = PUBLISHED_MIN_YEAR,
+    min_year: int = REVIEW_QUEUE_MIN_YEAR,
 ) -> list[list[str]]:
     """Merge current review candidates with preserved editorial decisions."""
     existing_rows = existing_rows or []
@@ -443,8 +443,8 @@ def _build_overrides_queue(
     for row in merged:
         row["suggested_closure_type"] = normalize_closure_type(row.get("suggested_closure_type"))
         row["closure_type"] = normalize_closure_type(row.get("closure_type"))
-
         row["control"] = _sheet_control_label(row["control"])
+
     # Within each status, newest closures first: those are the time-sensitive ones.
     status_order = {"needs_re_review": 0, "pending": 1, "needs_more_evidence": 2, "resolved": 3}
     merged.sort(key=lambda r: (r.get("fsa_closed_date_iso", ""), r.get("opeid8", "")), reverse=True)
@@ -495,7 +495,7 @@ def _filter_published_rows(raw: list[dict], min_year: int = PUBLISHED_MIN_YEAR) 
             or r.get("closed_date_iso", "")
         )
         closed_year = closed_date[:4] if len(closed_date) >= 4 else r.get("closed_year", "")
-        if not closed_year.isdigit() or int(closed_year) < min_year:
+        if not closed_year.isdigit() or not min_year <= int(closed_year) <= PUBLISHED_MAX_YEAR:
             continue
 
         event_id = r.get("closure_event_id", "")
@@ -513,6 +513,7 @@ def _filter_published_rows(raw: list[dict], min_year: int = PUBLISHED_MIN_YEAR) 
             "credential_level":           r.get("credential_level", ""),
             "enrollment_band":            r.get("enrollment_band", ""),
             "enrollment_headcount_total": r.get("enrollment_headcount_total", ""),
+            "enrollment_ipeds_year":       r.get("enrollment_ipeds_year", ""),
             "closed_date_iso":            closed_date,
             "closed_year":                closed_year,
             "closure_type":               published_ctype,
@@ -549,7 +550,7 @@ CAMPUS_TAB = "campus_closures"
 
 
 def _build_publication_sets(path: Path) -> tuple[list[dict], list[dict]]:
-    """Return (published rows from PUBLISHED_MIN_YEAR on, historical institution
+    """Return (published rows within the public window, historical institution
     closures from HISTORICAL_MIN_YEAR up to PUBLISHED_MIN_YEAR)."""
     every = _build_published_dicts(path, HISTORICAL_MIN_YEAR)
     current = [d for d in every if int(d["closed_year"]) >= PUBLISHED_MIN_YEAR]
@@ -750,10 +751,14 @@ def _existing_opeid8s(ws: gspread.Worksheet) -> set[str]:
 
 def _open_or_create_tab(sh: gspread.Spreadsheet, tab: str, ncols: int) -> gspread.Worksheet:
     try:
-        return sh.worksheet(tab)
+        ws = sh.worksheet(tab)
     except gspread.exceptions.WorksheetNotFound:
         print(f"  Tab '{tab}' not found — creating it.")
         return sh.add_worksheet(title=tab, rows=50_000, cols=ncols)
+    current_cols = getattr(ws, "col_count", None)
+    if isinstance(current_cols, int) and current_cols < ncols:
+        ws.resize(cols=ncols)
+    return ws
 
 
 # Editor-confirmed outcomes where operations continued under another
@@ -819,14 +824,14 @@ def _build_readme_data(generated_at: str = "") -> list[list]:
         ["TABS"],
         ["closure_list — complete candidate ledger and structured evidence; no candidate type is hidden."],
         ["overrides — one combined pending/resolved review queue keyed by closure_event_id."],
-        ["published — the tracker's list: institution (main-campus) closures, 2007 on."],
-        ["historical_closures — institution closures 1996-2006, for reference; not in the tracker or charts."],
-        ["  Unreviewed pre-2007 cases are no longer queued; editors' earlier decisions still apply."],
+        [f"published — institution closures, {PUBLISHED_MIN_YEAR}–{PUBLISHED_MAX_YEAR}."],
+        [f"historical_closures — institution closures {HISTORICAL_MIN_YEAR}–{PUBLISHED_MIN_YEAR - 1}, for reference."],
+        [f"  Unreviewed pre-{REVIEW_QUEUE_MIN_YEAR} cases are no longer queued; earlier decisions still apply."],
         ["campus_closures — closed campuses that report separately to IPEDS while their college continued."],
         ["  A MINIMUM, not a headline: ~11,600 locations closed since 2007 while their college continued,"],
         ["  most reporting under the parent (incl. extension and high-school sites). Also in by_year/by_state."],
-        ["by_year — institution-only total plus separate campus/all-event columns (2007 on)."],
-        ["by_state — institution-only total plus separate campus/all-event columns (2007 on)."],
+        [f"by_year — institution and campus counts, {PUBLISHED_MIN_YEAR}–{PUBLISHED_MAX_YEAR}."],
+        [f"by_state — institution and campus counts, {PUBLISHED_MIN_YEAR}–{PUBLISHED_MAX_YEAR}."],
         ["mergers — editor-confirmed mergers and affiliations (excluded from closure counts), with basis and source."],
         [""],
         ["OVERRIDES WORKFLOW"],
