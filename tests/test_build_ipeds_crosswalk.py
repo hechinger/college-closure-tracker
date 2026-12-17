@@ -13,7 +13,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 from build_ipeds_crosswalk import (
     _closed_year,
     _empty_ipeds,
-    _enrollment_band,
     _ipeds_from_row,
     _is_valid_opeid8,
     build_opeid6_rows_index,
@@ -29,10 +28,10 @@ from build_ipeds_crosswalk import (
     LEVEL_LABELS,
     CONTROL_LABELS,
     SECTOR_LABELS,
-    SIZE_LABELS,
     TRADITIONAL_SECTORS,
     MIN_YEAR,
 )
+from chain_closures import enrollment_bucket
 
 
 # ---------------------------------------------------------------------------
@@ -492,47 +491,14 @@ class TestConstants:
     def test_sector_labels_follow_ipeds_control_by_level(self, code, label):
         assert SECTOR_LABELS[code] == label
 
-    def test_size_labels_coverage(self):
-        for code in ("1", "2", "3", "4", "5"):
-            assert code in SIZE_LABELS
-
-
-# ---------------------------------------------------------------------------
-# _enrollment_band
-# ---------------------------------------------------------------------------
-
-class TestEnrollmentBand:
-    """_enrollment_band maps IPEDS size codes (1-5) to official federal labels."""
-
-    def test_code_1(self):
-        assert _enrollment_band("1") == "Under 1,000"
-
-    def test_code_2(self):
-        assert _enrollment_band("2") == "1,000–4,999"
-
-    def test_code_3(self):
-        assert _enrollment_band("3") == "5,000–9,999"
-
-    def test_code_4(self):
-        assert _enrollment_band("4") == "10,000–19,999"
-
-    def test_code_5(self):
-        assert _enrollment_band("5") == "20,000 and above"
-
-    def test_empty_returns_empty(self):
-        assert _enrollment_band("") == ""
-
-    def test_unknown_code_returns_empty(self):
-        assert _enrollment_band("9") == ""
-
-    def test_whitespace_stripped(self):
-        assert _enrollment_band("  3  ") == "5,000–9,999"
-
-    def test_zero_returns_empty(self):
-        assert _enrollment_band("0") == ""
-
-    def test_non_numeric_returns_empty(self):
-        assert _enrollment_band("n/a") == ""
+@pytest.mark.parametrize(("headcount", "band"), [
+    ("", ""), ("-2", ""), ("n/a", ""), ("0", "Under 100"), ("99", "Under 100"),
+    ("100", "100–499"), ("499", "100–499"), ("500", "500–999"), ("999", "500–999"),
+    ("1000", "1,000–4,999"), ("4999", "1,000–4,999"), ("5000", "5,000–9,999"),
+    ("9999", "5,000–9,999"), ("10000", "10,000+"), ("29672", "10,000+"),
+])
+def test_enrollment_band_boundaries(headcount, band):
+    assert enrollment_bucket(headcount) == band
 
 
 # ---------------------------------------------------------------------------
@@ -610,6 +576,27 @@ class TestEnrichmentNewFields:
             closures, *_make_indexes(self._base_cache(size="2"))
         )
         assert enriched[0]["enrollment_band"] == "1,000–4,999"
+
+    def test_uses_headcount_instead_of_ipeds_size_code(self):
+        row = _ipeds_from_row(self._base_cache(enroll="502", size="2")[0])
+        assert row["ipeds_size_code"] == "2"
+        assert row["enrollment_band"] == "500–999"
+
+    def test_non_degree_with_headcount_and_no_size_code(self):
+        source = self._base_cache(enroll="109", size="")[0]
+        source.update(level="3", highest_degree="0")
+        row = _ipeds_from_row(source)
+        assert row["credential_level"] == "Non-degree"
+        assert row["enrollment_band"] == "100–499"
+
+    def test_band_uses_fallback_headcount(self):
+        closures = [_fsa_rec("00100200", "2023-01-01")]
+        enriched, _ = enrich_closure_records(
+            closures, *_make_indexes(self._base_cache(enroll="", size="2")),
+            enrollment_by_unitid_year={("111", "2021"): "502"},
+        )
+        assert enriched[0]["enrollment_ipeds_year"] == "2021"
+        assert enriched[0]["enrollment_band"] == "500–999"
 
     def test_empty_ipeds_has_new_fields(self):
         result = _empty_ipeds()

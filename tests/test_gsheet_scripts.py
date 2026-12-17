@@ -285,6 +285,20 @@ class TestFilterPublishedRows:
         rows = [_inst_event(review_status="auto_resolved")]
         assert len(pgs._filter_published_rows(rows)) == 1
 
+    @pytest.mark.parametrize(("credential", "headcount", "old_band", "expected"), [
+        ("Bachelor's", "502", "1,000–4,999", "500–999"),
+        ("Non-degree", "109", "", "100–499"),
+        ("Non-degree", "", "Under 1,000", ""),
+    ])
+    def test_publication_recalculates_enrollment_band(self, credential, headcount, old_band, expected):
+        row = _inst_event(
+            credential_level=credential,
+            enrollment_headcount_total=headcount,
+            enrollment_band=old_band,
+        )
+        published, = pgs._filter_published_rows([row])
+        assert published["enrollment_band"] == expected
+
     def test_pending_new_closure_does_not_publish(self):
         rows = [_inst_event(review_status="pending", review_required="true")]
         assert pgs._filter_published_rows(rows) == []

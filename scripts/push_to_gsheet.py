@@ -536,7 +536,7 @@ def _filter_published_rows(raw: list[dict], min_year: int = PUBLISHED_MIN_YEAR) 
             "institution_category":       r.get("institution_category", ""),
             "program_level":              r.get("program_level", ""),
             "credential_level":           r.get("credential_level", ""),
-            "enrollment_band":            r.get("enrollment_band", ""),
+            "enrollment_band":            enrollment_bucket(r.get("enrollment_headcount_total", "")),
             "enrollment_headcount_total": r.get("enrollment_headcount_total", ""),
             "enrollment_ipeds_year":       r.get("enrollment_ipeds_year", ""),
             "closed_date_iso":            closed_date,

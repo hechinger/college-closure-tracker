@@ -40,6 +40,8 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+from chain_closures import enrollment_bucket
+
 PROJECT = Path(__file__).resolve().parent.parent
 YEAR_CACHE_DIR = (
     Path(r"C:\Users\mv3031\Desktop\Financial_Health_Project")
@@ -110,17 +112,6 @@ CREDENTIAL_LEVEL_LABELS: dict[str, str] = {
     "30": "Master's",
     "40": "Doctoral",
 }
-
-# IPEDS institutional size categories — official federal classification
-# Source: IPEDS Data Dictionary, variable INSTSIZE / SIZE
-SIZE_LABELS = {
-    "1": "Under 1,000",
-    "2": "1,000–4,999",
-    "3": "5,000–9,999",
-    "4": "10,000–19,999",
-    "5": "20,000 and above",
-}
-
 
 def _is_valid_opeid8(opeid: str) -> bool:
     return bool(opeid) and opeid not in MISSING_CODES and len(opeid) == 8 and opeid.isdigit()
@@ -313,11 +304,6 @@ def _closed_year(iso_date: str) -> int | None:
     return None
 
 
-def _enrollment_band(size_code: str) -> str:
-    """Map IPEDS size code (1–5) to the official federal size label."""
-    return SIZE_LABELS.get(size_code.strip(), "")
-
-
 def _credential_level(iclevel: str, highest_degree: str) -> str:
     """Derive credential level using iclevel as primary source.
 
@@ -380,7 +366,7 @@ def _ipeds_from_row(row: dict) -> dict:
         "credential_level":          _credential_level(level, row.get("highest_degree", "").strip()),
         "enrollment_headcount_total": enroll,
         "ipeds_size_code":           size_code,
-        "enrollment_band":           _enrollment_band(size_code),
+        "enrollment_band":           enrollment_bucket(enroll),
         "ipeds_year":                row.get("year", ""),
     }
 
@@ -492,6 +478,7 @@ def enrich_closure_records(
                 value = enrollment_by_unitid_year.get((match["unitid"], str(year)), "")
                 if value:
                     ipeds["enrollment_headcount_total"] = value
+                    ipeds["enrollment_band"] = enrollment_bucket(value)
                     enrollment_year = str(year)
                     break
 
